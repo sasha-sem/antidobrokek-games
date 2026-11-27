@@ -319,6 +319,17 @@
   font-size: 13px;
   margin: 4px 0 0;
 }
+.packPicker {
+  flex-basis: 100%;
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+}
+.packPicker label { position: relative; display: inline-grid; place-items: center; cursor: pointer; }
+.packPicker label:focus-within { outline: 2px solid #e6fd46; outline-offset: 3px; }
+.packPicker input { position: absolute; inset: 0; width: 100%; opacity: 0; cursor: pointer; }
+.packPicker p { margin: 0; }
+.packPicker p[role="alert"] { color: #ff91a4; }
 .lobbyDanger {
   min-height: 52px;
   padding: 0 24px;
@@ -976,19 +987,16 @@
 @keyframes acceptedIn {
   from { opacity: 0; transform: translateY(100%); }
 }
-/* Shared fixed-height slot for whichever action row is current (see the
-   comment on .actionsSlot in GamePage.tsx) — sized to the taller of the
-   two possible contents (answerButton 66px + acceptedSlot 24px + its 8px
-   margin = 98px) and vertically centers whatever's actually rendered, so
-   this row's own box never changes size across QUESTION/REVEAL/host
-   states and the flexible stage above never has to resize to compensate. */
 .actionsSlot {
   min-height: 98px;
   display: flex;
   flex-direction: column;
   justify-content: center;
 }
+.actionsSlot[data-player="true"] { min-height: 144px; }
 .hostControls, .reactions { min-height: 62px; display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
+.reactions[data-playing="true"] { min-height: 46px; align-items: center; }
+.reactions[data-playing="true"] .reactionButton { min-height: 40px; min-width: 0; padding: 0 12px; }
 .reactionButton {
   min-height: 54px;
   min-width: 120px;

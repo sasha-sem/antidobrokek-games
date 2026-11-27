@@ -124,6 +124,8 @@ class Room(Base):
     current_position: Mapped[int | None] = mapped_column(Integer, nullable=True)
     host_token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     question_grace_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
+    reveal_seconds: Mapped[int | None] = mapped_column(Integer)
+    local_pack_required: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
     started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
@@ -164,6 +166,18 @@ class QuestionRun(Base):
     started_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     ends_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     revealed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    next_question_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class QuestionReaction(Base):
+    __tablename__ = "question_reactions"
+
+    question_run_id: Mapped[str] = mapped_column(
+        ForeignKey("question_runs.id", ondelete="CASCADE"), primary_key=True
+    )
+    player_id: Mapped[str] = mapped_column(
+        ForeignKey("players.id", ondelete="CASCADE"), primary_key=True
+    )
 
 
 class Answer(Base, TimestampMixin):

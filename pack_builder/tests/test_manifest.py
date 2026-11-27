@@ -1,10 +1,13 @@
 import hashlib
+import json
 import uuid
+import zipfile
 from pathlib import Path, PureWindowsPath
 
 import pytest
 
 from dobrokek_pack_builder.manifest import safe_media_path, sha256_file, validate_manifest
+from dobrokek_pack_builder.player_pack import export_player_pack
 
 
 def make_manifest() -> dict:
@@ -39,6 +42,31 @@ def test_manifest_and_sha256(tmp_path: Path) -> None:
     path = tmp_path / "file.bin"
     path.write_bytes(b"dobrokek")
     assert sha256_file(path) == hashlib.sha256(b"dobrokek").hexdigest()
+
+
+def test_player_archive_exposes_only_media_and_checksums(tmp_path: Path) -> None:
+    manifest = make_manifest()
+    question = manifest["questions"][0]
+    video = b"example video"
+    question["size_bytes"] = len(video)
+    question["sha256"] = hashlib.sha256(video).hexdigest()
+    admin = tmp_path / "admin.zip"
+    output = tmp_path / "player.zip"
+    with zipfile.ZipFile(admin, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("manifest.json", json.dumps(manifest))
+        archive.writestr(question["media_path"], video)
+
+    export_player_pack(admin, output)
+
+    with zipfile.ZipFile(output) as archive:
+        assert archive.namelist() == ["player-pack.json", "videos/1.mp4"]
+        assert json.loads(archive.read("player-pack.json")) == {
+            "schema_version": 1,
+            "pack_id": manifest["pack_id"],
+            "sha256": [question["sha256"]],
+        }
+        assert archive.getinfo("videos/1.mp4").compress_type == zipfile.ZIP_STORED
+        assert archive.read("videos/1.mp4") == video
 
 
 def test_unknown_author_and_unsafe_path_are_rejected() -> None:

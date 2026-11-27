@@ -9,7 +9,7 @@ dependencies = [
   "jsonschema[format]>=4.23,<5",
   "pydantic-settings>=2.7,<3",
   "python-multipart>=0.0.20,<1",
-  "SQLAlchemy>=2.0.36,<3",
+  "SQLAlchemy[asyncio]>=2.0.36,<3",
   "uvicorn[standard]>=0.34,<1"
 ]
 

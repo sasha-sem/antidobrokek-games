@@ -14,6 +14,7 @@ from dotenv import load_dotenv
 from .authors import AuthorCatalog
 from .builder import build_pack, eligible_videos
 from .history import HistoryStore
+from .player_pack import export_player_pack
 from .selection import SelectionError
 from .telegram import TelegramSource
 
@@ -54,6 +55,7 @@ def build_parser() -> argparse.ArgumentParser:
     build.add_argument("--count", type=positive_int, default=20)
     build.add_argument("--title", required=True)
     build.add_argument("--output", type=Path, required=True)
+    build.add_argument("--player-output", type=Path, help="Путь к паку игрока (по умолчанию: *-player.zip)")
     build.add_argument("--max-duration", type=positive_int, default=60)
     build.add_argument("--max-file-size", type=positive_int, default=50, help="Лимит видео в МБ")
     build.add_argument("--allow-reuse", action="store_true")
@@ -70,6 +72,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     build.add_argument("--skip-unknown-authors", action="store_true")
     build.add_argument("--seed")
+    player = subparsers.add_parser("player-pack", help="Создать пак игрока из готового ZIP администратора")
+    player.add_argument("--input", type=Path, required=True)
+    player.add_argument("--output", type=Path, required=True)
     return parser
 
 
@@ -81,6 +86,14 @@ def _required_env(name: str) -> str:
 
 
 async def run(args: argparse.Namespace) -> None:
+    if args.command == "player-pack":
+        export_player_pack(args.input, args.output)
+        print(f"Пак игрока: {args.output.resolve()}")
+        return
+    if args.command == "build":
+        player_output = args.player_output or args.output.with_name(f"{args.output.stem}-player.zip")
+        if player_output.resolve() == args.output.resolve():
+            raise ValueError("Укажите разные пути для паков администратора и игрока")
     if not args.channel:
         raise RuntimeError("Укажите --channel или TELEGRAM_CHANNEL_ID")
     channel: int | str = int(args.channel) if str(args.channel).lstrip("-").isdigit() else args.channel
@@ -142,7 +155,9 @@ async def run(args: argparse.Namespace) -> None:
                 ffmpeg_binary=os.getenv("FFMPEG_BINARY", "ffmpeg"),
                 ffprobe_binary=os.getenv("FFPROBE_BINARY", "ffprobe"),
             )
-            print(f"Пак {manifest['pack_id']} создан: {args.output.resolve()}")
+            print(f"Пак администратора {manifest['pack_id']}: {args.output.resolve()}")
+            export_player_pack(args.output, player_output)
+            print(f"Пак игрока: {player_output.resolve()}")
             print("Итоговое распределение: " + ", ".join(f"{key}={value}" for key, value in selected_distribution.items()))
 
 
@@ -150,7 +165,7 @@ def main() -> None:
     load_dotenv()
     try:
         asyncio.run(run(build_parser().parse_args()))
-    except (RuntimeError, ValueError, SelectionError) as exc:
+    except (OSError, RuntimeError, ValueError, SelectionError) as exc:
         print(f"Ошибка: {exc}", file=sys.stderr)
         raise SystemExit(2) from exc
 

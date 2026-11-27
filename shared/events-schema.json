@@ -10,7 +10,8 @@
         "authenticated", "room_snapshot", "player_joined", "player_left",
         "player_connection_changed", "room_state_changed", "question_preload",
         "question_started", "answer_accepted", "question_revealed", "scoreboard_updated",
-        "reaction_accepted", "game_finished", "player_kicked", "error", "pong"
+        "reaction_accepted", "reveal_countdown_changed", "player_media_ready",
+        "game_finished", "player_kicked", "error", "pong"
       ]
     },
     "request_id": {"type": "string", "format": "uuid"},

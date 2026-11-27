@@ -40,7 +40,9 @@ export interface CurrentQuestion {
   selected_author_id?: string | null;
   is_correct?: boolean;
   reaction?: -1 | 1 | null;
+  reaction_submitted?: boolean;
   correct_author?: Author;
+  next_question_at?: string;
 }
 
 export interface RoomSnapshot {
@@ -50,7 +52,7 @@ export interface RoomSnapshot {
     state: RoomState;
     current_position: number | null;
   };
-  pack: { title: string; question_count: number };
+  pack: { title: string; question_count: number; player_pack_hash?: string };
   players: Player[];
   scoreboard: ScoreRow[];
   current_question?: CurrentQuestion;

@@ -148,6 +148,14 @@
 .field input::placeholder {
   color: #656565;
 }
+.localPackOption {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 14px;
+}
+.localPackOption input,
+.field input[type="range"] { accent-color: #e6fd46; }
 .field input:not([type="range"]):focus {
   border-color: #e6fd46 !important;
 }

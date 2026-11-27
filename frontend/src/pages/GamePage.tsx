@@ -10,6 +10,7 @@ import { useRoomSocket } from "../hooks/useRoomSocket";
 import { useSynchronizedPlayback } from "../hooks/useSynchronizedPlayback";
 import type { Author, CurrentQuestion, RoomSnapshot, ScoreRow, ServerEnvelope } from "../types/events";
 import { tokenKey } from "../utils/identity";
+import { readPlayerPack, type PlayerPack } from "../utils/playerPack";
 import { FinishedScreen } from "./FinishedScreen";
 import { InviteJoin } from "./InvitePage";
 import backdropStyles from "../components/AnimatedBackdrop.module.css";
@@ -72,6 +73,12 @@ function Connection({ code, role, token }: { code: string; role: "host" | "playe
   const [reveal, setReveal] = useState<RevealPayload | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [reaction, setReaction] = useState<-1 | 1 | null>(null);
+  const [reactionSubmitted, setReactionSubmitted] = useState(false);
+  const [localPack, setLocalPack] = useState<PlayerPack | null>(null);
+  const [packProgress, setPackProgress] = useState("");
+  const [packError, setPackError] = useState("");
+  const [checkingPack, setCheckingPack] = useState(false);
+  const [localVideo, setLocalVideo] = useState<{ blob: Blob; url: string } | null>(null);
   const [accepted, setAccepted] = useState(false);
   const [mediaReady, setMediaReady] = useState(new Set<string>());
   const error = useAutoDismiss();
@@ -103,18 +110,21 @@ function Connection({ code, role, token }: { code: string; role: "host" | "playe
       setSnapshot(next);
       setSelected(next.current_question?.selected_author_id ?? null);
       setReaction(next.current_question?.reaction ?? null);
+      setReactionSubmitted(next.current_question?.reaction_submitted ?? false);
       setReveal(next.current_question?.correct_author ? {
         correct_author: next.current_question.correct_author,
         correct_count: 0,
         selected_author_id: next.current_question.selected_author_id,
         is_correct: next.current_question.is_correct,
         scoreboard: next.scoreboard,
+        next_question_at: next.current_question.next_question_at,
       } : null);
     } else if (event.type === "question_preload") {
       const question = payload as unknown as CurrentQuestion;
       setReveal(null);
       setSelected(null);
       setReaction(null);
+      setReactionSubmitted(false);
       setAccepted(false);
       setVideoError(false);
       readyQuestion.current = "";
@@ -152,6 +162,9 @@ function Connection({ code, role, token }: { code: string; role: "host" | "playe
       setSnapshot((previous) => previous ? { ...previous, scoreboard: payload.scoreboard as ScoreRow[] } : previous);
     } else if (event.type === "reaction_accepted") {
       setReaction((payload.value as -1 | 1 | null) ?? null);
+      setReactionSubmitted(true);
+    } else if (event.type === "reveal_countdown_changed") {
+      setReveal((previous) => previous ? { ...previous, next_question_at: String(payload.next_question_at) } : previous);
     } else if (event.type === "player_media_ready") {
       setMediaReady((previous) => new Set(previous).add(String(payload.player_id)));
     } else if (event.type === "player_connection_changed") {
@@ -181,6 +194,60 @@ function Connection({ code, role, token }: { code: string; role: "host" | "playe
   const { status, serverOffsetMs, send } = useRoomSocket(code, role, token, onEvent);
   const question = snapshot?.current_question;
   const state = snapshot?.room.state;
+  const packHash = snapshot?.pack.player_pack_hash;
+  const verifiedPack = localPack && localPack.hash === packHash ? localPack : null;
+  const videoBlob = question && verifiedPack?.videos[question.position - 1];
+  const videoUrl = packHash
+    ? (localVideo && localVideo.blob === videoBlob ? localVideo.url : undefined)
+    : question?.media_url;
+
+  useEffect(() => {
+    if (!videoBlob) return;
+    const url = URL.createObjectURL(videoBlob);
+    setLocalVideo({ blob: videoBlob, url });
+    return () => URL.revokeObjectURL(url);
+  }, [videoBlob]);
+
+  const selectPlayerPack = async (file: File) => {
+    if (!packHash || checkingPack) return;
+    setCheckingPack(true);
+    setPackProgress("Открываем пак…");
+    setPackError("");
+    try {
+      const pack = await readPlayerPack(file, packHash, (checked, total) => {
+        setPackProgress(`Проверка видео · ${checked}/${total}`);
+      });
+      setLocalPack(pack);
+      setVideoError(false);
+    } catch (cause) {
+      setPackError(cause instanceof Error ? cause.message : "Не удалось открыть пак игрока");
+    } finally {
+      setCheckingPack(false);
+    }
+  };
+
+  const packPicker = packHash ? (
+    <div className={styles.packPicker}>
+      {verifiedPack ? <p role="status">Пак игрока проверен · {verifiedPack.videos.length} видео</p> : (
+        <>
+          <label className={homeStyles.secondary}>
+            {checkingPack ? packProgress : "Открыть ZIP-пак игрока"}
+            <input
+              type="file"
+              accept=".zip,application/zip"
+              disabled={checkingPack}
+              onChange={(event) => {
+                const file = event.currentTarget.files?.[0];
+                event.currentTarget.value = "";
+                if (file) void selectPlayerPack(file);
+              }}
+            />
+          </label>
+          {packError ? <p role="alert">{packError}</p> : null}
+        </>
+      )}
+    </div>
+  ) : null;
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 200);
@@ -220,13 +287,12 @@ function Connection({ code, role, token }: { code: string; role: "host" | "playe
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Keeps the actual <video> volume in sync with the persisted/adjusted
-  // level — .volume isn't a reflected HTML attribute like `muted`, so a
-  // freshly mounted (or freshly loaded) video element doesn't pick up
-  // anything other than the browser's own default (1.0) on its own.
-  useEffect(() => {
-    if (videoRef.current) videoRef.current.volume = volume;
-  }, [volume, question?.media_url]);
+  // A new local clip mounts its video element after the blob URL is ready.
+  // Apply the selected volume as soon as that element is attached.
+  const attachVideo = useCallback((video: HTMLVideoElement | null) => {
+    videoRef.current = video;
+    if (video) video.volume = volume;
+  }, [volume]);
 
   const {
     autoplayMuted,
@@ -254,27 +320,31 @@ function Connection({ code, role, token }: { code: string; role: "host" | "playe
     return () => window.removeEventListener("keydown", listener);
   }, [authors, role, send, state]);
 
-  const countdown = useMemo(() => {
-    if (!question?.ends_at) return null;
-    const deadline = new Date(question.ends_at).getTime() + (question.grace_seconds ?? 0) * 1000;
-    return Math.max(0, Math.ceil((deadline - (now + serverOffsetMs)) / 1000));
-  }, [now, question?.ends_at, question?.grace_seconds, serverOffsetMs]);
+  const serverNow = now + serverOffsetMs;
+  const videoTimeLeftMs = question?.ends_at ? Date.parse(question.ends_at) - serverNow : null;
+  const videoCountdown = question && videoTimeLeftMs !== null && videoTimeLeftMs > 0
+    ? Math.ceil(Math.min(question.duration_ms, videoTimeLeftMs) / 1000)
+    : null;
+  const answerCountdown = videoTimeLeftMs !== null && videoTimeLeftMs <= 0
+    ? Math.max(0, Math.ceil((videoTimeLeftMs + (question?.grace_seconds ?? 0) * 1000) / 1000))
+    : null;
+  let timerLabel = "—";
+  if (state === "PRELOADING") timerLabel = "Загрузка";
+  else if (state === "REVEAL") timerLabel = "Ответ";
+  else if (videoCountdown !== null) timerLabel = `Мем · ${videoCountdown} с`;
+  else if (answerCountdown !== null) timerLabel = `На ответ · ${answerCountdown} с`;
 
   const revealCountdown = useMemo(() => {
     if (!reveal?.next_question_at) return null;
     return Math.max(0, Math.ceil((new Date(reveal.next_question_at).getTime() - (now + serverOffsetMs)) / 1000));
   }, [now, reveal?.next_question_at, serverOffsetMs]);
 
-  // Derived from the same server-synced clock as `countdown` (not the
-  // video element's own `timeupdate`) so it can't visibly diverge from
-  // what useSynchronizedPlayback is actually driving the video toward —
-  // buffering stalls the video, not this.
+  // Use the same server clock for the countdown, progress and playback.
   const videoProgress = useMemo(() => {
     if (state !== "QUESTION" || !question?.starts_at) return 0;
-    const startsAt = new Date(question.starts_at).getTime();
-    const elapsedMs = now + serverOffsetMs - startsAt;
+    const elapsedMs = serverNow - Date.parse(question.starts_at);
     return Math.max(0, Math.min(1, elapsedMs / question.duration_ms));
-  }, [state, now, serverOffsetMs, question?.starts_at, question?.duration_ms]);
+  }, [state, serverNow, question?.starts_at, question?.duration_ms]);
 
   // The sound toggle/volume slider fade during idle playback like a real
   // player's chrome — active whenever a clip is actually up (QUESTION or
@@ -303,13 +373,19 @@ function Connection({ code, role, token }: { code: string; role: "host" | "playe
   const displayVolume = displayMuted ? 0 : volume;
   const volumePosition = `calc(${VOLUME_THUMB_WIDTH / 2}px + (100% - ${VOLUME_THUMB_WIDTH}px) * ${displayVolume})`;
 
-  const mediaLoaded = () => {
-    if (state !== "PRELOADING" || !question) return;
-    const key = `${question.position}:${question.media_url}`;
+  const mediaLoaded = useCallback(() => {
+    if (state !== "PRELOADING" || !question || !videoUrl) return;
+    const key = `${question.position}:${videoUrl}`;
     if (readyQuestion.current === key) return;
-    readyQuestion.current = key;
-    if (role === "player") send("player_media_ready");
-  };
+    if (role === "player" && send("player_media_ready", { position: question.position })) {
+      readyQuestion.current = key;
+    }
+  }, [state, question, videoUrl, role, send]);
+
+  useEffect(() => {
+    if (status !== "connected") readyQuestion.current = "";
+    else if ((videoRef.current?.readyState ?? 0) >= HTMLMediaElement.HAVE_FUTURE_DATA) mediaLoaded();
+  }, [mediaLoaded, status]);
 
   // A browser won't autoplay-with-sound video that no click ever primed —
   // and the round's video is started by a server-scheduled timer, not a
@@ -343,9 +419,11 @@ function Connection({ code, role, token }: { code: string; role: "host" | "playe
   // flash-back right before the button crossfades into the "done" text.
   const [justReadied, setJustReadied] = useState(false);
   const markReady = () => {
+    if (packHash && !verifiedPack) return;
     void primeAudioUnlock();
-    setJustReadied(true);
-    send("player_ready", { ready: true });
+    if (send("player_ready", { ready: true, player_pack_hash: verifiedPack?.hash })) {
+      setJustReadied(true);
+    }
   };
   // Marking ready is effectively one-way through this UI (no "unready"
   // control) and, once every connected player has done it, starts the
@@ -475,12 +553,13 @@ function Connection({ code, role, token }: { code: string; role: "host" | "playe
         <section className={styles.lobbyAction}>
           {role === "player" ? (
             <>
+              {packPicker}
               <div className={styles.readySlot} data-ready={Boolean(ownPlayer?.is_ready)}>
                 <button
                   type="button"
                   className={styles.readyButton}
                   data-holding={readyFilled}
-                  disabled={Boolean(ownPlayer?.is_ready)}
+                  disabled={Boolean(ownPlayer?.is_ready) || Boolean(packHash && !verifiedPack) || status !== "connected"}
                   onPointerDown={startReady}
                   onPointerUp={cancelReady}
                   onPointerLeave={cancelReady}
@@ -564,15 +643,17 @@ function Connection({ code, role, token }: { code: string; role: "host" | "playe
         style={{ backgroundSize: `${(state === "QUESTION" ? videoProgress : 0) * 100}% 100%` }}
       >
         <strong>Вопрос {question?.position ?? "—"}/{snapshot.pack.question_count}</strong>
-        <div className={styles.timer} data-low={countdown !== null && countdown <= 3}>{state === "PRELOADING" ? "Загрузка" : state === "REVEAL" ? "Ответ" : `${countdown ?? "—"} с`}</div>
+        <div className={styles.timer} role="timer" data-low={state === "QUESTION" && answerCountdown !== null && answerCountdown <= 3}>
+          {timerLabel}
+        </div>
         <span>Комната {code}</span>
       </header>
       <section className={styles.gameGrid}>
         <div className={styles.stage} onPointerMove={soundVisibility.wake} onPointerDown={soundVisibility.wake}>
-          {question ? (
+          {videoUrl ? (
             <video
-              ref={videoRef}
-              src={question.media_url}
+              ref={attachVideo}
+              src={videoUrl}
               playsInline
               preload="auto"
               muted={muted}
@@ -697,19 +778,16 @@ function Connection({ code, role, token }: { code: string; role: "host" | "playe
               </div>
             </div>
           ) : null}
-          {videoError ? <div className={styles.videoError}>Видео не загрузилось. Проверьте сеть и обновите страницу.</div> : null}
+          {videoError ? (
+            <div className={styles.videoError}>
+              {packHash ? "Браузер не смог открыть видео из пака." : "Видео не загрузилось. Проверьте сеть и обновите страницу."}
+            </div>
+          ) : null}
+          {packHash && !verifiedPack ? <div className={styles.overlay}>{packPicker}</div> : null}
         </div>
       </section>
 
-      {/* One fixed-height slot for whichever action row is current (player's
-          answer grid, host's reveal-question controls, or the post-reveal
-          reactions) — these differ in natural height, and this used to be
-          three separately-sized sections stacked straight into the grid, so
-          switching between them (e.g. answering → REVEAL's reactions) grew
-          or shrank this row and made the flexible stage above visibly jump
-          to compensate. Centering a variable-height child inside a shared
-          min-height keeps that row's box constant across every state. */}
-      <div className={styles.actionsSlot}>
+      <div className={styles.actionsSlot} data-player={role === "player"}>
         {state === "QUESTION" && role === "player" ? (
           <>
             <section className={styles.answers} aria-label="Варианты ответа">
@@ -741,47 +819,48 @@ function Connection({ code, role, token }: { code: string; role: "host" | "playe
         ) : null}
         {state === "QUESTION" && role === "host" ? (
           <section className={styles.hostControls}>
-            <button className={homeStyles.secondary} disabled={countdown !== 0} onClick={() => send("host_reveal_question")}>Раскрыть ответ</button>
+            <button className={homeStyles.secondary} disabled={answerCountdown !== 0} onClick={() => send("host_reveal_question")}>Раскрыть ответ</button>
             <button className={styles.lobbyDanger} onClick={() => send("host_finish_game")}>Завершить игру</button>
           </section>
         ) : null}
-        {state === "REVEAL" ? (
-          <section className={styles.reactions}>
-            {role === "player" ? (
-              <>
-                <button
-                  type="button"
-                  className={styles.reactionButton}
-                  onClick={() => { if (videoRef.current) { videoRef.current.currentTime = 0; void videoRef.current.play(); } }}
-                >
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-                    <path d="M1 4v6h6M3.51 15a9 9 0 1 0 2.13-9.36L1 10" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-                  </svg>
-                  <span>Повторить мем</span>
-                </button>
-                <button type="button" className={styles.reactionButton} data-active={reaction === 1} onClick={() => send("reaction_set", { value: 1 })}>
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-                    <path d="M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-                  </svg>
-                  <span>Лайк</span>
-                </button>
-                <button type="button" className={styles.reactionButton} data-active={reaction === -1} onClick={() => send("reaction_set", { value: -1 })}>
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-                    <path d="M10 15v4a3 3 0 0 0 3 3l4-9V2H5.72a2 2 0 0 0-2 1.7l-1.38 9a2 2 0 0 0 2 2.3zm7-13h2.67A2.31 2.31 0 0 1 22 4v7a2.31 2.31 0 0 1-2.33 2H17" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-                  </svg>
-                  <span>Дизлайк</span>
-                </button>
-                <button type="button" className={styles.reactionButton} data-active={reaction === null} onClick={() => send("reaction_set", { value: null })}>
-                  <span>Пропустить</span>
-                </button>
-                <p className={styles.autoNext}>{question?.position === snapshot.pack.question_count ? `Итоги через ${revealCountdown ?? "—"} с` : `Следующий мем через ${revealCountdown ?? "—"} с`}</p>
-              </>
-            ) : (
-              <>
-                <button className={homeStyles.primary} onClick={() => send("host_next_question")}>Следующий вопрос →</button>
-                <button className={styles.lobbyDanger} onClick={() => send("host_finish_game")}>Завершить игру</button>
-              </>
-            )}
+        {role === "player" && question && (state === "QUESTION" || state === "REVEAL") ? (
+          <section className={styles.reactions} aria-label="Оценка мема" data-playing={state === "QUESTION"}>
+            {state === "REVEAL" && videoUrl ? (
+              <button
+                type="button"
+                className={styles.reactionButton}
+                onClick={() => { if (videoRef.current) { videoRef.current.currentTime = 0; void videoRef.current.play(); } }}
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                  <path d="M1 4v6h6M3.51 15a9 9 0 1 0 2.13-9.36L1 10" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+                <span>Повторить мем</span>
+              </button>
+            ) : null}
+            <button type="button" className={styles.reactionButton} data-active={reaction === 1} aria-pressed={reaction === 1} onClick={() => send("reaction_set", { value: 1, position: question.position })}>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                <path d="M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+              <span>Лайк</span>
+            </button>
+            <button type="button" className={styles.reactionButton} data-active={reaction === -1} aria-pressed={reaction === -1} onClick={() => send("reaction_set", { value: -1, position: question.position })}>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                <path d="M10 15v4a3 3 0 0 0 3 3l4-9V2H5.72a2 2 0 0 0-2 1.7l-1.38 9a2 2 0 0 0 2 2.3zm7-13h2.67A2.31 2.31 0 0 1 22 4v7a2.31 2.31 0 0 1-2.33 2H17" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+              <span>Дизлайк</span>
+            </button>
+            <button type="button" className={styles.reactionButton} data-active={reactionSubmitted && reaction === null} aria-pressed={reactionSubmitted && reaction === null} onClick={() => send("reaction_set", { value: null, position: question.position })}>
+              <span>Пропустить</span>
+            </button>
+            {state === "REVEAL" && revealCountdown !== null ? (
+              <p className={styles.autoNext}>{question.position === snapshot.pack.question_count ? `Итоги через ${revealCountdown} с` : `Следующий мем через ${revealCountdown} с`}</p>
+            ) : null}
+          </section>
+        ) : null}
+        {state === "REVEAL" && role === "host" ? (
+          <section className={styles.hostControls}>
+            <button className={homeStyles.primary} onClick={() => send("host_next_question")}>Следующий вопрос →</button>
+            <button className={styles.lobbyDanger} onClick={() => send("host_finish_game")}>Завершить игру</button>
           </section>
         ) : null}
       </div>

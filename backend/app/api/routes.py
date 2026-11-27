@@ -65,6 +65,8 @@ async def create_host_room(
     host_secret: str = Form(...),
     pack: UploadFile = File(...),
     question_grace_seconds: int = Form(...),
+    reveal_seconds: int | None = Form(default=None, ge=0, le=60),
+    local_pack_required: bool = Form(False),
 ) -> HostRoomResponse:
     settings = request.app.state.settings
     if not verify_secret(host_secret, settings.host_secret):
@@ -88,7 +90,10 @@ async def create_host_room(
             session_factory=request.app.state.database.session_factory,
             storage=request.app.state.storage,
         )
-        room, token = await request.app.state.game.create_room(pack_id, question_grace_seconds)
+        room, token = await request.app.state.game.create_room(
+            pack_id, question_grace_seconds,
+            reveal_seconds=reveal_seconds, local_pack_required=local_pack_required,
+        )
     return HostRoomResponse(
         room_code=room.code,
         host_token=token,

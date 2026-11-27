@@ -42,6 +42,8 @@ export function HomePage() {
   const [hostSecret, setHostSecret] = useState("");
   const [pack, setPack] = useState<File | null>(null);
   const [grace, setGrace] = useState(() => readPersistedGrace());
+  const [revealSeconds, setRevealSeconds] = useState(10);
+  const [localPackRequired, setLocalPackRequired] = useState(false);
   const [progress, setProgress] = useState<number | null>(null);
   const [progressLeaving, setProgressLeaving] = useState(false);
   const progressHideTimer = useRef<number | null>(null);
@@ -181,7 +183,9 @@ export function HomePage() {
       }
       setProgressLeaving(false);
       setProgress(0);
-      const result = await createRoom(hostSecret, pack, grace, setProgress);
+      const result = await createRoom(hostSecret, pack, grace, setProgress, {
+        revealSeconds, localPackRequired,
+      });
       sessionStorage.setItem(tokenKey("host", result.room_code), result.host_token);
       navigate(result.player_url);
     } catch (caught) {
@@ -338,7 +342,7 @@ export function HomePage() {
               </label>
               <label className={styles.file} data-invalid={hostErrors.invalid.pack}>
                 <span title={pack?.name}>
-                  {hostErrors.invalid.pack ? "Заполните это поле" : pack ? pack.name : "Выбрать dobrokek-pack.zip"}
+                  {hostErrors.invalid.pack ? "Заполните это поле" : pack ? pack.name : "Выбрать ZIP-пак администратора"}
                 </span>
                 <small>{pack ? `${(pack.size / 1024 / 1024).toFixed(1)} МБ` : "ZIP до 500 МБ"}</small>
                 <input
@@ -373,6 +377,21 @@ export function HomePage() {
                   </div>
                   <div className={styles.rangeThumb} style={{ left: rangePosition }} />
                 </div>
+              </label>
+              <label className={styles.field}>
+                <span>Максимум на оценку после раскрытия · {revealSeconds} с</span>
+                <input
+                  aria-label="Максимум на оценку после раскрытия"
+                  type="range" min="0" max="60" value={revealSeconds}
+                  onChange={(event) => setRevealSeconds(Number(event.target.value))}
+                />
+              </label>
+              <label className={styles.localPackOption}>
+                <input
+                  type="checkbox" checked={localPackRequired}
+                  onChange={(event) => setLocalPackRequired(event.target.checked)}
+                />
+                Воспроизводить из ZIP-пака игрока
               </label>
               {progress !== null && (busyVisible || progressLeaving) ? (
                 <div className={progressLeaving ? `${styles.progress} ${styles.progressLeaving}` : styles.progress}>

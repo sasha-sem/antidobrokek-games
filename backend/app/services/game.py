@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import secrets
-from datetime import timedelta
+from datetime import datetime, timedelta
+from hashlib import sha256
 from typing import Any
 
 from sqlalchemy import case, func, select
@@ -18,6 +19,7 @@ from app.models.tables import (
     PackAuthor,
     PackItem,
     Player,
+    QuestionReaction,
     QuestionRun,
     Reaction,
     Room,
@@ -52,9 +54,14 @@ class GameService:
             raise QuizError("Комната не найдена", code="room_not_found", status_code=404)
         return room
 
-    async def create_room(self, pack_id: str, grace_seconds: int) -> tuple[Room, str]:
+    async def create_room(
+        self, pack_id: str, grace_seconds: int, *,
+        reveal_seconds: int | None = None, local_pack_required: bool = False,
+    ) -> tuple[Room, str]:
         if not 0 <= grace_seconds <= 60:
             raise QuizError("Дополнительное время должно быть от 0 до 60 секунд")
+        if reveal_seconds is not None and not 0 <= reveal_seconds <= 60:
+            raise QuizError("Время на оценку должно быть от 0 до 60 секунд")
         token = new_token()
         async with self.sessions() as session, session.begin():
             open_room = await session.scalar(select(Room.id).where(Room.state.in_(OPEN_ROOM_STATES)))
@@ -79,6 +86,8 @@ class GameService:
                 state=RoomState.LOBBY.value,
                 host_token_hash=hash_token(token),
                 question_grace_seconds=grace_seconds,
+                reveal_seconds=reveal_seconds,
+                local_pack_required=local_pack_required,
             )
             session.add(room)
             await session.flush()
@@ -142,6 +151,9 @@ class GameService:
         async with self.sessions() as session, session.begin():
             player = await session.get(Player, player_id)
             if player:
+                room = await session.get(Room, player.room_id)
+                if room.local_pack_required and room.state == RoomState.LOBBY.value:
+                    player.is_ready = False
                 player.is_connected = connected
                 player.last_seen_at = utcnow()
 
@@ -173,10 +185,25 @@ class GameService:
                 "starts_at": run.started_at,
                 "ends_at": run.ends_at,
                 "grace_seconds": room.question_grace_seconds,
-                "revealed_at": run.revealed_at,
+                "next_question_at": self._reveal_deadline(room, run) if run.revealed_at else None,
             }
 
-    async def set_player_ready(self, room_id: str, player_id: str, ready: bool = True) -> None:
+    async def _player_pack_hash(self, session, pack_id: str) -> str:
+        hashes = await session.scalars(
+            select(Meme.content_hash).join(PackItem, PackItem.meme_id == Meme.id)
+            .where(PackItem.pack_id == pack_id).order_by(PackItem.position)
+        )
+        return sha256("\n".join([pack_id, *hashes]).encode()).hexdigest()
+
+    def _reveal_deadline(self, room: Room, run: QuestionRun) -> datetime:
+        if run.next_question_at:
+            return run.next_question_at
+        seconds = self.settings.reveal_duration_seconds if room.reveal_seconds is None else max(2, room.reveal_seconds)
+        return run.revealed_at + timedelta(seconds=seconds)
+
+    async def set_player_ready(
+        self, room_id: str, player_id: str, ready: bool = True, pack_hash: str | None = None,
+    ) -> None:
         async with self.sessions() as session, session.begin():
             room = await session.get(Room, room_id)
             player = await session.get(Player, player_id)
@@ -184,6 +211,8 @@ class GameService:
                 raise QuizError("Игрок не принадлежит комнате", code="forbidden")
             if room.state != RoomState.LOBBY.value:
                 raise QuizError("Готовность можно менять только в лобби", code="invalid_state")
+            if ready and room.local_pack_required and pack_hash != await self._player_pack_hash(session, room.pack_id):
+                raise QuizError("Выберите пак игрока для этой комнаты", code="wrong_player_pack")
             player.is_ready = ready
 
     async def _current_item(self, session, room: Room) -> tuple[PackItem, Meme]:
@@ -210,8 +239,8 @@ class GameService:
                 players = (
                     await session.scalars(select(Player).where(Player.room_id == room.id))
                 ).all()
-                if not players:
-                    raise QuizError("Для старта нужен хотя бы одиной игрок", code="no_players")
+                if not players or (room.local_pack_required and not any(p.is_connected for p in players)):
+                    raise QuizError("Для старта нужен хотя бы один игрок", code="no_players")
                 if any(player.is_connected and not player.is_ready for player in players):
                     raise QuizError("Не все подключённые игроки готовы", code="players_not_ready")
                 room.current_position = 1
@@ -331,6 +360,7 @@ class GameService:
             if not automatic and utcnow() < run.ends_at:
                 raise QuizError("Нельзя раскрыть ответ до конца видео", code="video_not_finished")
             run.revealed_at = utcnow()
+            run.next_question_at = self._reveal_deadline(room, run)
             room.state = RoomState.REVEAL.value
             meme = await session.get(Meme, run.meme_id)
             author = await session.get(Author, meme.author_id)
@@ -344,18 +374,23 @@ class GameService:
                 "position": room.current_position,
                 "correct_author": {"id": author.id, "display_name": author.display_name},
                 "correct_count": int(correct_count or 0),
+                "next_question_at": run.next_question_at,
             }
 
-    async def set_reaction(self, room_id: str, player_id: str, value: int | None) -> dict[str, Any]:
-        if value not in (-1, 1, None):
+    async def set_reaction(
+        self, room_id: str, player_id: str, value: int | None, position: int | None = None,
+    ) -> dict[str, Any]:
+        if value is not None and (type(value) is not int or value not in (-1, 1)):
             raise QuizError("Реакция должна быть -1, 1 или null", code="invalid_reaction")
         async with self.sessions() as session, session.begin():
             room = await session.get(Room, room_id)
             player = await session.get(Player, player_id)
             if not room or not player or player.room_id != room.id:
                 raise QuizError("Игрок не принадлежит комнате", code="forbidden")
-            if room.state != RoomState.REVEAL.value:
-                raise QuizError("Реакции доступны после раскрытия", code="invalid_state")
+            if room.state not in (RoomState.QUESTION.value, RoomState.REVEAL.value) or (
+                position is not None and position != room.current_position
+            ):
+                raise QuizError("Оценка этого мема недоступна", code="invalid_state")
             run = await session.scalar(
                 select(QuestionRun).where(
                     QuestionRun.room_id == room.id, QuestionRun.position == room.current_position
@@ -382,7 +417,32 @@ class GameService:
                         last_room_id=room.id,
                     )
                 )
-            return {"value": value}
+            if not await session.get(QuestionReaction, (run.id, player_id)):
+                session.add(QuestionReaction(question_run_id=run.id, player_id=player_id))
+            return {"value": value, "position": run.position}
+
+    async def shorten_reveal(self, room_id: str, player_ids: set[str]) -> datetime | None:
+        if not player_ids:
+            return None
+        async with self.sessions() as session, session.begin():
+            room = await session.get(Room, room_id)
+            if room.state != RoomState.REVEAL.value:
+                return None
+            run = await session.scalar(
+                select(QuestionRun).where(
+                    QuestionRun.room_id == room_id, QuestionRun.position == room.current_position
+                )
+            )
+            early_deadline = run.revealed_at + timedelta(seconds=2)
+            if early_deadline >= self._reveal_deadline(room, run):
+                return None
+            reacted = await session.scalars(
+                select(QuestionReaction.player_id).where(QuestionReaction.question_run_id == run.id)
+            )
+            if player_ids <= set(reacted):
+                run.next_question_at = early_deadline
+                return early_deadline
+            return None
 
     async def finish(self, room_id: str) -> dict[str, Any]:
         async with self.sessions() as session, session.begin():
@@ -419,17 +479,22 @@ class GameService:
             await session.delete(player)
 
     async def _scoreboard(self, session, room_id: str) -> list[dict[str, Any]]:
+        score = func.coalesce(
+            func.sum(case((Answer.is_correct.is_(True) & QuestionRun.revealed_at.is_not(None), 1), else_=0)),
+            0,
+        )
         rows = (
             await session.execute(
                 select(
                     Player.id,
                     Player.display_name,
-                    func.coalesce(func.sum(case((Answer.is_correct.is_(True), 1), else_=0)), 0).label("score"),
+                    score.label("score"),
                 )
                 .outerjoin(Answer, Answer.player_id == Player.id)
+                .outerjoin(QuestionRun, QuestionRun.id == Answer.question_run_id)
                 .where(Player.room_id == room_id)
                 .group_by(Player.id)
-                .order_by(func.coalesce(func.sum(case((Answer.is_correct.is_(True), 1), else_=0)), 0).desc(), Player.joined_at)
+                .order_by(score.desc(), Player.joined_at)
             )
         ).all()
         scoreboard = []
@@ -510,6 +575,8 @@ class GameService:
                 ],
                 "scoreboard": await self._scoreboard(session, room.id),
             }
+            if room.local_pack_required and player_id:
+                payload["pack"]["player_pack_hash"] = await self._player_pack_hash(session, room.pack_id)
             if room.current_position:
                 _, meme = await self._current_item(session, room)
                 current: dict[str, Any] = {
@@ -525,7 +592,13 @@ class GameService:
                     )
                 )
                 if run:
-                    current.update({"starts_at": run.started_at, "ends_at": run.ends_at})
+                    current.update({
+                        "starts_at": run.started_at,
+                        "ends_at": run.ends_at,
+                        "grace_seconds": room.question_grace_seconds,
+                    })
+                    if room.state == RoomState.REVEAL.value and run.revealed_at:
+                        current["next_question_at"] = self._reveal_deadline(room, run)
                     if room.state in (RoomState.REVEAL.value, RoomState.FINISHED.value):
                         author = await session.get(Author, meme.author_id)
                         current["correct_author"] = {"id": author.id, "display_name": author.display_name}
@@ -543,8 +616,12 @@ class GameService:
                             )
                         )
                         current["selected_author_id"] = answer.selected_author_id if answer else None
-                        current["is_correct"] = answer.is_correct if answer else False
+                        if "correct_author" in current:
+                            current["is_correct"] = answer.is_correct if answer else False
                         current["reaction"] = reaction.value if reaction else None
+                        current["reaction_submitted"] = bool(
+                            await session.get(QuestionReaction, (run.id, player_id))
+                        )
                 current.update(await self._preload_payload(session, room, meme))
                 payload["current_question"] = current
             if room.state == RoomState.FINISHED.value:

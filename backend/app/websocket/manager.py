@@ -5,7 +5,7 @@ from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from fastapi import WebSocket
+from fastapi import WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
 
 from app.core.errors import QuizError
@@ -74,11 +74,13 @@ class ConnectionManager:
                 await previous.close(code=4001, reason="Ведущий подключился в другой вкладке")
             self.hosts[room.id] = socket
         else:
-            previous = self.players[room.id].get(player_id)
-            if previous and previous is not socket:
-                await previous.close(code=4001, reason="Игрок переподключился")
-            self.players[room.id][player_id] = socket
-            await self.game.set_connection(player_id, True)
+            async with self.transition_locks[room.id]:
+                previous = self.players[room.id].get(player_id)
+                if previous and previous is not socket:
+                    await previous.close(code=4001, reason="Игрок переподключился")
+                self.media_ready[room.id].discard(player_id)
+                self.players[room.id][player_id] = socket
+                await self.game.set_connection(player_id, True)
 
     async def unregister(self, socket: WebSocket, room: Room, role: str, player_id: str | None) -> None:
         room_id = room.id
@@ -86,15 +88,18 @@ class ConnectionManager:
             if self.hosts.get(room_id) is socket:
                 self.hosts.pop(room_id, None)
             return
-        if self.players[room_id].get(player_id) is socket:
-            self.players[room_id].pop(player_id, None)
-            await self.game.set_connection(player_id, False)
-            await self.broadcast(
-                room_id,
-                "player_connection_changed",
-                {"player_id": player_id, "is_connected": False},
-            )
-            await self._broadcast_snapshot(room)
+        async with self.transition_locks[room_id]:
+            if self.players[room_id].get(player_id) is socket:
+                self.players[room_id].pop(player_id, None)
+                self.media_ready[room_id].discard(player_id)
+                await self.game.set_connection(player_id, False)
+                await self.broadcast(
+                    room_id,
+                    "player_connection_changed",
+                    {"player_id": player_id, "is_connected": False},
+                )
+                await self._broadcast_snapshot(room)
+                await self._maybe_finish_reveal(room)
 
     async def authenticated_snapshot(
         self, socket: WebSocket, room: Room, role: str, player_id: str | None
@@ -110,11 +115,16 @@ class ConnectionManager:
             await self._broadcast_snapshot(room)
 
     async def _broadcast_snapshot(self, room: Room) -> None:
+        sockets = list(self.players[room.id].items())
         host = self.hosts.get(room.id)
         if host:
-            await self.send(host, "room_snapshot", await self.game.snapshot(room.code))
-        for player_id, socket in list(self.players[room.id].items()):
-            await self.send(socket, "room_snapshot", await self.game.snapshot(room.code, player_id))
+            sockets.append((None, host))
+        for player_id, socket in sockets:
+            snapshot = await self.game.snapshot(room.code, player_id)
+            try:
+                await self.send(socket, "room_snapshot", snapshot)
+            except WebSocketDisconnect:
+                continue
 
     def _replace_task(self, mapping: dict[str, asyncio.Task], room_id: str, coroutine) -> None:
         existing = mapping.pop(room_id, None)
@@ -138,13 +148,10 @@ class ConnectionManager:
                     )
                 elif room.state == "REVEAL":
                     timing = await self.game.current_question_timing(room.id)
-                    revealed_at = timing.get("revealed_at") or utcnow()
-                    elapsed = max(0.0, (utcnow() - revealed_at).total_seconds())
-                    delay = max(0.0, self.game.settings.reveal_duration_seconds - elapsed)
                     self._replace_task(
                         self.reveal_tasks,
                         room.id,
-                        self._advance_after_reveal(room, delay_seconds=delay),
+                        self._advance_after_reveal(room, timing["next_question_at"] or utcnow()),
                     )
             except QuizError:
                 continue
@@ -173,7 +180,8 @@ class ConnectionManager:
     async def _preload_timeout(self, room: Room) -> None:
         try:
             await asyncio.sleep(self.game.settings.preload_timeout_seconds)
-            await self._start_question(room)
+            async with self.transition_locks[room.id]:
+                await self._start_question(room)
         except (asyncio.CancelledError, QuizError):
             return
 
@@ -192,18 +200,21 @@ class ConnectionManager:
             await asyncio.sleep(max(0, (ends_at - utcnow()).total_seconds()))
             connected, answered = await self.game.connected_answer_status(room.id)
             if connected and answered < connected:
-                await asyncio.sleep(payload["grace_seconds"])
-            await self._reveal(room, automatic=True)
+                deadline = ends_at + timedelta(seconds=payload["grace_seconds"])
+                await asyncio.sleep(max(0, (deadline - utcnow()).total_seconds()))
+            async with self.transition_locks[room.id]:
+                await self._reveal(room, automatic=True)
         except (asyncio.CancelledError, QuizError):
             return
 
     async def _reveal(self, room: Room, *, automatic: bool) -> None:
+        payload = await self.game.reveal(room.id, automatic=automatic)
         task = self.question_tasks.pop(room.id, None)
         if task and task is not asyncio.current_task():
             task.cancel()
-        payload = await self.game.reveal(room.id, automatic=automatic)
         snapshot = await self.game.snapshot(room.code)
-        next_question_at = utcnow() + timedelta(seconds=self.game.settings.reveal_duration_seconds)
+        shortened = await self.game.shorten_reveal(room.id, set(self.players[room.id]))
+        next_question_at = shortened or payload["next_question_at"]
         base = {
             **payload,
             "scoreboard": snapshot["scoreboard"],
@@ -211,37 +222,50 @@ class ConnectionManager:
         }
         host = self.hosts.get(room.id)
         if host:
-            await self.send(host, "question_revealed", base)
+            try:
+                await self.send(host, "question_revealed", base)
+            except Exception:
+                pass
         for player_id, socket in list(self.players[room.id].items()):
             own = await self.game.player_answer_for_reveal(room.id, player_id)
-            await self.send(socket, "question_revealed", {**base, **own})
+            try:
+                await self.send(socket, "question_revealed", {**base, **own})
+            except Exception:
+                pass
         await self.broadcast(room.id, "scoreboard_updated", {"scoreboard": snapshot["scoreboard"]})
         self._replace_task(
             self.reveal_tasks,
             room.id,
-            self._advance_after_reveal(room),
+            self._advance_after_reveal(room, next_question_at),
         )
 
-    async def _advance_after_reveal(
-        self,
-        room: Room,
-        *,
-        delay_seconds: float | None = None,
-    ) -> None:
+    async def _advance_after_reveal(self, room: Room, deadline: datetime) -> None:
         try:
-            await asyncio.sleep(
-                self.game.settings.reveal_duration_seconds
-                if delay_seconds is None
-                else delay_seconds
-            )
+            await asyncio.sleep(max(0, (deadline - utcnow()).total_seconds()))
             async with self.transition_locks[room.id]:
-                result = await self.game.preload(room.id, first=False)
-                if "position" in result:
-                    await self._start_preload(room, result)
-                else:
-                    await self.broadcast(room.id, "game_finished", result)
+                await self._advance(room)
         except (asyncio.CancelledError, QuizError):
             return
+
+    async def _advance(self, room: Room) -> None:
+        result = await self.game.preload(room.id, first=False)
+        task = self.reveal_tasks.pop(room.id, None)
+        if task and task is not asyncio.current_task():
+            task.cancel()
+        if "position" in result:
+            await self._start_preload(room, result)
+        else:
+            await self.broadcast(room.id, "game_finished", result)
+
+    async def _maybe_finish_reveal(self, room: Room) -> None:
+        early_deadline = await self.game.shorten_reveal(room.id, set(self.players[room.id]))
+        if early_deadline is None:
+            return
+        if early_deadline <= utcnow():
+            await self._advance(room)
+        else:
+            self._replace_task(self.reveal_tasks, room.id, self._advance_after_reveal(room, early_deadline))
+            await self.broadcast(room.id, "reveal_countdown_changed", {"next_question_at": early_deadline})
 
     async def _maybe_auto_start_game(self, room: Room) -> None:
         async with self.transition_locks[room.id]:
@@ -274,42 +298,64 @@ class ConnectionManager:
             await self.send(socket, "pong", {"client_time": payload.get("client_time")}, request_id)
             return
         if event_type == "player_ready" and role == "player":
-            await self.game.set_player_ready(room.id, player_id, bool(payload.get("ready", True)))
+            async with self.transition_locks[room.id]:
+                if self.players[room.id].get(player_id) is not socket:
+                    return
+                await self.game.set_player_ready(
+                    room.id, player_id, bool(payload.get("ready", True)), payload.get("player_pack_hash")
+                )
             await self.broadcast(room.id, "room_state_changed", {"state": "LOBBY"})
             await self._broadcast_snapshot(room)
             await self._maybe_auto_start_game(room)
             return
         if event_type == "player_media_ready" and role == "player":
-            self.media_ready[room.id].add(player_id)
-            await self.broadcast(room.id, "player_media_ready", {"player_id": player_id})
-            await self._maybe_auto_start(room)
+            async with self.transition_locks[room.id]:
+                current = (await self.game.snapshot(room.code))["room"]
+                if self.players[room.id].get(player_id) is not socket or current["state"] != "PRELOADING":
+                    return
+                if payload.get("position", current["current_position"]) != current["current_position"]:
+                    return
+                self.media_ready[room.id].add(player_id)
+                await self.broadcast(room.id, "player_media_ready", {"player_id": player_id})
+                await self._maybe_auto_start(room)
             return
         if event_type == "answer_submit" and role == "player":
-            accepted = await self.game.submit_answer(room.id, player_id, str(payload.get("author_id", "")))
-            await self.send(socket, "answer_accepted", accepted, request_id)
+            async with self.transition_locks[room.id]:
+                accepted = await self.game.submit_answer(room.id, player_id, str(payload.get("author_id", "")))
+                await self.send(socket, "answer_accepted", accepted, request_id)
+                timing = await self.game.current_question_timing(room.id)
+                if utcnow() >= timing["ends_at"]:
+                    connected, answered = await self.game.connected_answer_status(room.id)
+                    if connected and answered == connected:
+                        await self._reveal(room, automatic=True)
             return
         if event_type == "reaction_set" and role == "player":
-            accepted = await self.game.set_reaction(room.id, player_id, payload.get("value"))
-            await self.send(socket, "reaction_accepted", accepted, request_id)
+            async with self.transition_locks[room.id]:
+                if self.players[room.id].get(player_id) is not socket:
+                    return
+                if "value" not in payload:
+                    raise QuizError("Выберите реакцию или пропустите оценку", code="invalid_reaction")
+                accepted = await self.game.set_reaction(
+                    room.id, player_id, payload["value"], payload.get("position")
+                )
+                await self.send(socket, "reaction_accepted", accepted, request_id)
+                await self._maybe_finish_reveal(room)
             return
         if role != "host":
             raise QuizError("Это действие доступно только ведущему", code="forbidden")
         if event_type == "host_start_game":
-            preload = await self.game.preload(room.id, first=True)
-            await self._start_preload(room, preload)
+            async with self.transition_locks[room.id]:
+                preload = await self.game.preload(room.id, first=True)
+                await self._start_preload(room, preload)
         elif event_type == "host_start_question":
-            await self._start_question(room)
+            async with self.transition_locks[room.id]:
+                await self._start_question(room)
         elif event_type == "host_reveal_question":
-            await self._reveal(room, automatic=False)
+            async with self.transition_locks[room.id]:
+                await self._reveal(room, automatic=False)
         elif event_type == "host_next_question":
-            reveal_task = self.reveal_tasks.pop(room.id, None)
-            if reveal_task:
-                reveal_task.cancel()
-            result = await self.game.preload(room.id, first=False)
-            if "position" in result:
-                await self._start_preload(room, result)
-            else:
-                await self.broadcast(room.id, "game_finished", result)
+            async with self.transition_locks[room.id]:
+                await self._advance(room)
         elif event_type == "host_finish_game":
             reveal_task = self.reveal_tasks.pop(room.id, None)
             if reveal_task:

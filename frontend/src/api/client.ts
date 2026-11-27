@@ -55,12 +55,17 @@ export function createRoom(
   pack: File,
   graceSeconds: number,
   onProgress: (progress: number) => void,
+  options?: { revealSeconds: number; localPackRequired: boolean },
 ): Promise<{ room_code: string; host_token: string; host_url: string; player_url: string }> {
   return new Promise((resolve, reject) => {
     const body = new FormData();
     body.append("host_secret", hostSecret);
     body.append("pack", pack);
     body.append("question_grace_seconds", String(graceSeconds));
+    if (options) {
+      body.append("reveal_seconds", String(options.revealSeconds));
+      body.append("local_pack_required", String(options.localPackRequired));
+    }
     const request = new XMLHttpRequest();
     request.open("POST", "/api/host/rooms");
     request.upload.onprogress = (event) => {
